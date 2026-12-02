@@ -558,12 +558,35 @@ def _supports_media_in_tool_results(provider: str, model: str) -> bool:
         return False
 
 
-def _accepts_tool_result_images(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> bool:
+def _gemini_openai_compat_endpoint(base_url: str) -> bool:
+    """True for Gemini's OpenAI-compatibility endpoint (``.../v1beta/openai``).
+
+    That shim rejects image parts inside tool-result messages with HTTP 400
+    ``Invalid content part type: image_url`` even when the model is vision-capable, while the same part in a
+    user message is accepted (#161392). The native Gemini API and its multimodal ``functionResponse`` support
+    are unaffected, so only the OpenAI-compatibility route is vetoed here."""
+    parsed = urlparse(str(base_url or "").strip())
+    return (parsed.hostname or "").lower() == "generativelanguage.googleapis.com" and "/openai" in parsed.path.lower()
+
+
+def _configured_base_url(cfg: Any) -> str:
+    """``model.base_url`` from a loaded config dict, or ``""`` when the route uses the provider default."""
+    model_cfg = cfg.get("model") if isinstance(cfg, dict) else None
+    return str(model_cfg.get("base_url") or "") if isinstance(model_cfg, dict) else ""
+
+
+def _accepts_tool_result_images(
+    provider: str, model: str, cfg: Optional[dict[str, Any]], base_url: str = "",
+) -> bool:
     """One gate for both native lanes — the ``vision_analyze`` fast path and the ``computer_use`` capture route
-    (#115248): the profile's ``supports_vision_tool_messages=False`` veto first, then either the provider's tool
-    results are known to carry media or the per-model capability lookup (config override → catalog incl. the
-    profile's ``model_capabilities`` → local probes) attests the model as vision-capable."""
+    (#115248): the profile's ``supports_vision_tool_messages=False`` veto first, then the Gemini
+    OpenAI-compatibility endpoint veto (#161392), then either the provider's tool results are known to carry media
+    or the per-model capability lookup (config override → catalog incl. the profile's ``model_capabilities`` →
+    local probes) attests the model as vision-capable."""
     if _profile_rejects_tool_media(provider, model):
+        return False
+    route = base_url or _configured_base_url(cfg)
+    if _gemini_openai_compat_endpoint(route):
         return False
     if _supports_media_in_tool_results(provider, model):
         return True
@@ -571,22 +594,28 @@ def _accepts_tool_result_images(provider: str, model: str, cfg: Optional[dict[st
     return _lookup_supports_vision(provider, model, cfg) is True
 
 
-def _native_tool_result_images(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> bool:
+def _native_tool_result_images(
+    provider: str, model: str, cfg: Optional[dict[str, Any]], base_url: str = "",
+) -> bool:
     """THE gate for every tool that can hand the main model pixels (``vision_analyze``, browser and
     ``computer_use`` screenshots, MCP ``ImageContent``): image routing resolves to ``native``
     (``agent.image_input_mode``, an explicit ``auxiliary.vision`` backend, the catalog) AND the
     route accepts images inside tool results. One predicate, so the lane never depends on which
     tool produced the image."""
     from agent.image_routing import decide_image_input_mode
-    return decide_image_input_mode(provider, model, cfg) == "native" and _accepts_tool_result_images(provider, model, cfg)
+    return decide_image_input_mode(provider, model, cfg) == "native" and _accepts_tool_result_images(
+        provider, model, cfg, base_url,
+    )
 
 
 def _should_use_native_vision_fast_path() -> bool:
     """:func:`_native_tool_result_images` for the active main model; any failure → False."""
     try:
-        from agent.auxiliary_client import _read_main_provider, _read_main_model
+        from agent.auxiliary_client import _read_main_provider, _read_main_model, _read_main_base_url
         from hermes_cli.config import load_config
-        return _native_tool_result_images(_read_main_provider(), _read_main_model(), load_config())
+        return _native_tool_result_images(
+            _read_main_provider(), _read_main_model(), load_config(), _read_main_base_url(),
+        )
     except Exception as exc:
         logger.debug("Native vision fast-path check failed: %s", exc)
         return False

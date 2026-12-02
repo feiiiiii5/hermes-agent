@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 
 from tools.vision_tools import (
+    _accepts_tool_result_images,
     _build_native_vision_tool_result,
     _handle_vision_analyze,
     _supports_media_in_tool_results,
@@ -113,6 +114,43 @@ class TestSupportsMediaInToolResults:
                 assert _should_use_native_vision_fast_path() is False
         finally:
             clear_runtime_main()
+
+    def test_gemini_openai_compat_endpoint_vetoes_tool_result_images(self):
+        """Gemini's OpenAI-compatibility shim 400s on image parts inside tool results (#161392);
+        the native Gemini endpoint keeps its capability lookup."""
+        from agent import image_routing
+
+        compat = "https://generativelanguage.googleapis.com/v1beta/openai"
+        with patch.object(image_routing, "_lookup_supports_vision", return_value=True):
+            assert _accepts_tool_result_images("gemini", "gemini-4-neon", {"model": {"base_url": compat}}) is False
+            assert _accepts_tool_result_images(
+                "gemini", "gemini-4-neon", {}, base_url=compat,
+            ) is False
+            assert _accepts_tool_result_images(
+                "gemini", "gemini-4-neon", {"model": {"base_url": "https://generativelanguage.googleapis.com/v1beta"}},
+            ) is True
+
+    def test_gemini_openai_compat_route_vetoes_native_fast_path(self):
+        """The live main runtime's OpenAI-compat base URL must keep vision_analyze off the
+        native tool-result lane, where the shim rejects the image (#161392)."""
+        from tools.vision_tools import _should_use_native_vision_fast_path
+        from agent.auxiliary_client import set_runtime_main, clear_runtime_main
+        from agent import image_routing
+
+        for base_url, expected in (
+            ("https://generativelanguage.googleapis.com/v1beta/openai", False),
+            ("https://generativelanguage.googleapis.com/v1beta", True),
+        ):
+            set_runtime_main("gemini", "gemini-4-neon", base_url=base_url, api_mode="chat_completions")
+            try:
+                with patch.object(
+                    image_routing, "decide_image_input_mode", return_value="native"
+                ), patch.object(
+                    image_routing, "_lookup_supports_vision", return_value=True
+                ):
+                    assert _should_use_native_vision_fast_path() is expected
+            finally:
+                clear_runtime_main()
 
     def test_openrouter_xiaomi_route_vetoes_native_fast_path(self):
         """A vision-capable catalog entry cannot override a routed Xiaomi veto."""
