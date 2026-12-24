@@ -84,6 +84,30 @@ describe('parseMcpImport', () => {
       ])
     })
 
+    it.each([
+      [String.raw`"C:\Users\me\My Files"`, String.raw`C:\Users\me\My Files`],
+      [String.raw`"C:\hermes-qa"`, String.raw`C:\hermes-qa`],
+      [String.raw`'C:\Users\me\My Files'`, String.raw`C:\Users\me\My Files`],
+      [String.raw`C:\hermes-qa`, String.raw`C:\hermes-qa`],
+      [String.raw`"a\q\"b\\c\$d"`, String.raw`a\q"b\c$d`]
+    ])('preserves quoted path and shell escape semantics: %s', (arg, expected) => {
+      expect(parseMcpImport(`npx -y @modelcontextprotocol/server-filesystem ${arg}`)).toEqual([
+        {
+          config: { args: ['-y', '@modelcontextprotocol/server-filesystem', expected], command: 'npx' },
+          name: 'filesystem'
+        }
+      ])
+    })
+
+    it('infers a node server name from a double-quoted Windows script path', () => {
+      expect(parseMcpImport(String.raw`node "C:\Users\me\My Servers\weather.js" --port 3010`)).toEqual([
+        {
+          config: { args: [String.raw`C:\Users\me\My Servers\weather.js`, '--port', '3010'], command: 'node' },
+          name: 'weather'
+        }
+      ])
+    })
+
     it('parses multiple command lines into multiple entries', () => {
       expect(parseMcpImport('uvx mcp-server-fetch\nnpx -y @modelcontextprotocol/server-memory')).toEqual([
         { config: { args: ['mcp-server-fetch'], command: 'uvx' }, name: 'fetch' },
