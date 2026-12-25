@@ -249,6 +249,34 @@ def _from_cause_chain(error: Exception, pick: Callable[[Any], Any], default: Any
     return default
 
 
+def explicit_cause_chain(error: Exception) -> tuple[Exception, ...]:
+    """A complete, bounded explicit chain; empty if cyclic, deep or interrupted."""
+    if isinstance(error, InterruptedError):
+        return ()
+    chain = [error]
+    for _ in range(4):
+        cause = chain[-1].__cause__
+        if cause is None:
+            return tuple(chain)
+        if not isinstance(cause, Exception) or isinstance(cause, InterruptedError):
+            return ()
+        if any(cause is item for item in chain):
+            return ()
+        chain.append(cause)
+    return tuple(chain) if chain[-1].__cause__ is None else ()
+
+
+def inferred_status_from_name(error: BaseException) -> Optional[int]:
+    """SDK errors that identify an HTTP rejection by type rather than a response."""
+    name = type(error).__name__
+    return 429 if name == "RateLimitError" else 401 if "authenticationerror" in name.lower() else None
+
+
+def is_gemini_stream_wrapper(error: Exception) -> bool:
+    """Only the official plugin's explicit stream transport wrapping shape."""
+    return type(error).__name__ == "GeminiAPIError" and getattr(error, "code", None) == "gemini_stream_error"
+
+
 def _status_of(exc: Any) -> Optional[int]:
     code = getattr(exc, "status_code", None)
     if isinstance(code, int):

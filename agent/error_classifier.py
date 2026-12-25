@@ -19,7 +19,8 @@ from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
 from agent.provider_error_resets import body_reset
 from agent.retry_utils import (
-    _from_cause_chain, _status_of, parse_retry_after_seconds, provider_error_source, reset_delay_from_message, reset_envelope,
+    _from_cause_chain, _status_of, explicit_cause_chain, inferred_status_from_name, is_gemini_stream_wrapper,
+    parse_retry_after_seconds, provider_error_source, reset_delay_from_message, reset_envelope,
 )
 
 logger = logging.getLogger(__name__)
@@ -1152,9 +1153,42 @@ def _by_message(c: _Ctx) -> Optional[Verdict]:
     return _classify_402(c.msg, dict) if usage_limit else _first_match(size_text, _MESSAGE_TAIL_RULES)
 
 
+def explicit_httpx_transport_reason(error: Exception, *, stream_provider: Optional[str] = None) -> Optional[FailoverReason]:
+    """Recognize deliberately wrapped transport failures, not incidental context errors."""
+    if error.__cause__ is None or (stream_provider is not None and not is_gemini_stream_wrapper(error)):
+        return None
+    import httpx
+    import ssl
+
+    transport_types = (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.PoolTimeout,
+                       httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)
+    if isinstance(error, transport_types):
+        return None
+    chain = explicit_cause_chain(error)
+    if not any(isinstance(item, transport_types) for item in chain[1:]):
+        return None
+    if any(_status_of(item) is not None or inferred_status_from_name(item) is not None or _body_of(item) for item in chain):
+        return None
+    if any(isinstance(item, ssl.SSLCertVerificationError)
+           or any(pattern in str(item).lower() for pattern in _SSL_CERT_VERIFY_PATTERNS)
+           for item in chain):
+        return FailoverReason.ssl_cert_verification
+    if stream_provider is not None:
+        # Honor built-in semantic rejections without invoking provider hooks again inside the stream loop.
+        c = _Ctx(error, None, {}, str(error).lower(), stream_provider, "", 0, 200000, 0)
+        verdict = next((v for stage in (_provider_special_cases, _moa_special_cases, _by_error_code, _by_message)
+                        if (v := stage(c)) is not None), None)
+        if verdict is not None and verdict["reason"] is not _R.timeout:
+            return None
+    return FailoverReason.timeout
+
+
 def _by_transport(c: _Ctx) -> Optional[Verdict]:
     """SSL, disconnect, circuit-breaker and transport-type heuristics, in that order."""
     msg = c.msg
+    wrapped_reason = explicit_httpx_transport_reason(c.error) if c.status_code is None else None
+    if wrapped_reason is _R.ssl_cert_verification:
+        return _V_SSL_CERT
     # Cert failure → fail fast (checked first: also contains "[ssl:"); transient
     # alert → retry, before disconnects so a flaky handshake never compresses.
     ssl = _first_match(msg, ((_SSL_CERT_VERIFY_PATTERNS, _V_SSL_CERT), (_SSL_TRANSIENT_PATTERNS, _V_TIMEOUT)))
@@ -1186,7 +1220,7 @@ def _by_transport(c: _Ctx) -> Optional[Verdict]:
         return _v(_R.timeout, **_ABORT_FALLBACK)
     transport = (c.error_type in _TRANSPORT_ERROR_TYPES or any(m in c.error_type for m in _TRANSPORT_TYPE_MARKERS)
                  or isinstance(c.error, (TimeoutError, ConnectionError, OSError)))
-    return _V_TIMEOUT if transport else None
+    return _V_TIMEOUT if transport or wrapped_reason is _R.timeout else None
 
 
 def _by_status(c: _Ctx) -> Optional[Verdict]:
@@ -1223,8 +1257,7 @@ def classify_api_error(
     status_code = _extract_status_code(error)
     # Some SDK RateLimitError / AuthenticationError classes set no .status_code; the class names it.
     if status_code is None:
-        name = type(error).__name__
-        status_code = 429 if name == "RateLimitError" else 401 if "authenticationerror" in name.lower() else None
+        status_code = inferred_status_from_name(error)
     # Read the 429 body, headers and buffered envelope from the same response. Hooks still see the wrapper.
     rate_limit_error = provider_error_source(error) if status_code == 429 else None
     body = (_body_of(rate_limit_error) or {}) if rate_limit_error is not None else _extract_error_body(error)
